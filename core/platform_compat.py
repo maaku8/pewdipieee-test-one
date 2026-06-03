@@ -132,6 +132,7 @@ def kill_process_tree(pid: Optional[int]) -> None:
 
 # ── Shell / executable resolution ───────────────────────────────────────────
 _BASH_CACHE: Optional[str] = None
+_BASH_FLAVOUR: Optional[str] = None  # "git", "wsl", or "posix"
 _BASH_PROBED = False
 
 # Common Git-for-Windows install locations to probe when bash isn't on PATH.
@@ -171,6 +172,21 @@ def _windows_bash_fallbacks() -> List[str]:
     return paths
 
 
+def _is_wsl_bash(path: str) -> bool:
+    """True if ``path`` points to the WSL ``bash.exe`` shim in system32.
+
+    WSL bash runs inside a Linux subsystem with a separate filesystem
+    namespace (Windows ``C:\\`` is at ``/mnt/c``). Scripts that use native
+    Windows paths (``C:/Users/...``) will silently fail under WSL bash.
+    Cookbook/background-job scripts always use Windows-native paths, so we
+    must prefer Git Bash (MSYS2) which shares the Windows filesystem.
+    """
+    if not path:
+        return False
+    normed = ntpath.normcase(ntpath.abspath(path))
+    return "system32" in normed or "syswow64" in normed
+
+
 def find_bash() -> Optional[str]:
     """Locate a real ``bash`` interpreter, or None.
 
@@ -178,19 +194,76 @@ def find_bash() -> Optional[str]:
     agent ``bash`` tool, background jobs, Cookbook scripts) emit bash syntax, so
     when a bash is present we use it and keep full parity with POSIX. Result is
     cached.
+
+    On Windows, Git Bash (MSYS2) is strongly preferred over WSL bash because
+    it shares the native Windows filesystem. WSL bash is kept as a fallback
+    and callers use :func:`bash_flavour` / :func:`win_to_bash_path` to
+    translate paths into the form the resolved bash understands.
     """
-    global _BASH_CACHE, _BASH_PROBED
+    global _BASH_CACHE, _BASH_FLAVOUR, _BASH_PROBED
     if _BASH_PROBED:
         return _BASH_CACHE
     _BASH_PROBED = True
     found = which_tool("bash")
-    if not found and IS_WINDOWS:
-        for cand in _windows_bash_fallbacks():
-            if os.path.exists(cand):
-                found = cand
-                break
+    if IS_WINDOWS:
+        # Git Bash shares the Windows filesystem; WSL bash does not.
+        # Always try the Git Bash fallback paths first when which_tool
+        # returned WSL bash (system32/bash.exe) or returned nothing.
+        if not found or _is_wsl_bash(found):
+            wsl_fallback = found  # keep as last resort
+            found = None
+            for cand in _windows_bash_fallbacks():
+                if os.path.exists(cand):
+                    found = cand
+                    break
+            if not found:
+                found = wsl_fallback
+        _BASH_FLAVOUR = "wsl" if (found and _is_wsl_bash(found)) else "git" if found else None
+    else:
+        _BASH_FLAVOUR = "posix" if found else None
     _BASH_CACHE = found
     return found
+
+
+def bash_flavour() -> Optional[str]:
+    """Return the flavour of bash that :func:`find_bash` resolved.
+
+    Possible values (after ``find_bash`` has been called at least once):
+
+    * ``"git"``   — Git Bash / MSYS2 on Windows. Paths use ``/c/...``.
+    * ``"wsl"``   — WSL bash on Windows. Paths use ``/mnt/c/...``.
+    * ``"posix"`` — Native POSIX bash (Linux / macOS).
+    * ``None``    — No bash found, or ``find_bash`` not yet called.
+    """
+    if not _BASH_PROBED:
+        find_bash()
+    return _BASH_FLAVOUR
+
+
+def win_to_bash_path(win_path: str) -> str:
+    """Convert a Windows path to the form understood by the resolved bash.
+
+    Git Bash (MSYS2) uses ``/c/Users/...``; WSL uses ``/mnt/c/Users/...``.
+    On POSIX or when the path is already POSIX-style, returns it unchanged.
+
+    Must be called after :func:`find_bash` so the flavour is known. If no
+    bash was found, falls back to the Git Bash convention (harmless — the
+    path won't be used without a bash anyway).
+    """
+    if not win_path:
+        return win_path
+    # Normalise backslashes first
+    p = win_path.replace("\\", "/")
+    # Only translate if it looks like a drive-letter path (C:/...)
+    if len(p) >= 2 and p[1] == ":":
+        drive = p[0].lower()
+        rest = p[2:]  # includes the leading /
+        flavour = bash_flavour()
+        if flavour == "wsl":
+            return f"/mnt/{drive}{rest}"
+        # Git Bash (default for Windows)
+        return f"/{drive}{rest}"
+    return p
 
 
 def has_bash() -> bool:

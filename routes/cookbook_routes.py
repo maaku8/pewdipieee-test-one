@@ -358,13 +358,15 @@ def setup_cookbook_routes() -> APIRouter:
         pid_path = TMUX_LOG_DIR / f"{session_id}.pid"
         bash = find_bash()
         if bash:
-            # Run the existing bash wrapper verbatim through Git Bash, redirecting
-            # all output to the log the poller reads. Paths handed to bash use
-            # POSIX form + shell-quoting so drive paths / spaces survive.
+            from core.platform_compat import win_to_bash_path
+            # Run the existing bash wrapper verbatim through the resolved
+            # bash (Git Bash or WSL), redirecting all output to the log the
+            # poller reads. Paths are converted via win_to_bash_path so they
+            # resolve under whichever bash flavour is in use.
             inner = TMUX_LOG_DIR / f"{session_id}_run.sh"
             inner.write_text("\n".join(bash_lines) + "\n", encoding="utf-8")
-            lp = shlex.quote(log_path.as_posix())
-            ip = shlex.quote(inner.as_posix())
+            lp = shlex.quote(win_to_bash_path(str(log_path)))
+            ip = shlex.quote(win_to_bash_path(str(inner)))
             script_path = TMUX_LOG_DIR / f"{session_id}.sh"
             script_path.write_text(
                 f"bash {ip} > {lp} 2>&1\n",
@@ -441,11 +443,20 @@ def setup_cookbook_routes() -> APIRouter:
             lines.append(f"export HF_TOKEN='{_bash_squote(req.hf_token)}'")
         # Ensure pip-user scripts (e.g. hf CLI installed via --user) are on PATH
         lines.append('export PATH="$HOME/.local/bin:$PATH"')
-        # When Odysseus runs from a venv (e.g. native macOS install), put its bin
-        # on PATH so the tmux shell finds the bundled `hf`/`python3` without an
-        # activated venv. Local bash runs only — meaningless over SSH/Windows.
-        if not req.remote_host and req.platform != "windows":
+        # When Odysseus runs from a venv, put its bin/Scripts dir on PATH so the
+        # tmux/detached shell finds the bundled `hf`/`python3` without an
+        # activated venv. Local bash runs only — meaningless over SSH.
+        if not req.remote_host:
             lines.append(_local_tooling_path_export(sys.executable))
+        # On Windows (Git Bash), `python3` is usually absent — only `python.exe`
+        # exists. Define a shell function and export it so subshells (bash -c)
+        # used by the pip install fallback chain also see it.
+        # Also force UTF-8 I/O: the detached process has no console, so Python
+        # defaults to the system charmap (cp1252) which chokes on Unicode
+        # characters like ✓ that the hf CLI prints on completion.
+        if IS_WINDOWS and not req.remote_host:
+            lines.append('export PYTHONIOENCODING=utf-8')
+            lines.append('if ! command -v python3 >/dev/null 2>&1 && command -v python >/dev/null 2>&1; then python3() { python "$@"; }; export -f python3; fi')
         # Best-effort install hf CLI (always). hf_transfer (Rust parallel downloader)
         # is fast but flaky on large files — it tends to crash near the end at high
         # throughput. Retries set disable_hf_transfer to fall back to the plain,
@@ -932,6 +943,9 @@ def setup_cookbook_routes() -> APIRouter:
             # shell resolves the bundled python3/hf, mirroring the download flow.
             if not remote:
                 runner_lines.append(_local_tooling_path_export(sys.executable))
+            if IS_WINDOWS and not remote:
+                runner_lines.append('export PYTHONIOENCODING=utf-8')
+                runner_lines.append('if ! command -v python3 >/dev/null 2>&1 && command -v python >/dev/null 2>&1; then python3() { python "$@"; }; export -f python3; fi')
             runner_lines.append("export FLASHINFER_DISABLE_VERSION_CHECK=1")
             if req.hf_token:
                 runner_lines.append(f"export HF_TOKEN='{_bash_squote(req.hf_token)}'")
